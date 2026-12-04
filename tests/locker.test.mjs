@@ -161,6 +161,14 @@ function makeFake() {
         hits.runs.push({ headers: req.headers, body: JSON.parse(body) });
         return json(201, { ReceiptId: RECEIPT, VerifyUrl: 'http://web/receipts/' + RECEIPT, ChainIndex: 1, Hash: VECTORS.chain.receipts[0].hash, PrevHash: '', InstallId: AGENT, Receipt: vectorReceipt, StoredBytes: body.length, Duplicate: false, Allowance: allowance });
       }
+      // Past the free allowance while Locker still records: kept, and the allowance says so.
+      if (req.url === '/api/v1/locker/installs/lockedInstall/runs' && req.method === 'POST') {
+        return json(201, { ReceiptId: RECEIPT, VerifyUrl: 'http://web/receipts/' + RECEIPT, ChainIndex: 1, Hash: VECTORS.chain.receipts[0].hash, PrevHash: '', InstallId: 'lockedInstall', Receipt: vectorReceipt, StoredBytes: body.length, Duplicate: false, Allowance: { ...allowance, State: 'locked', RunsUsed: 250, RunsRemaining: 0, Exhausted: true } });
+      }
+      // Recording has stopped: the server's refusal as LockerRecordingStop.RefusalMessage words it.
+      if (req.url === '/api/v1/locker/installs/stoppedInstall/runs' && req.method === 'POST') {
+        return json(409, { title: 'locker_recording_stopped', status: 409, detail: 'Recording stopped on 2027-01-15: no Locker plan covers this account, and this run was not archived. Choose a plan and the next run is archived: http://web/billing/locker' });
+      }
       if (req.url.startsWith(`/api/v1/locker/installs/${INSTALL}/search?`) && req.method === 'GET') {
         hits.searches.push(req.url);
         return json(200, { Matches: [{ ReceiptId: RECEIPT, ChainIndex: 1, CapturedAt: '2026-11-05T18:02:13.004Z', WorkflowName: 'Slice 2', RunId: 'task-1', Status: 'success', SizeBytes: 120, Redacted: false, Paths: ['/inputs/email'] }], Scanned: 3, Truncated: false, ScannedThrough: '2026-11-05T18:02:13.004Z' });
@@ -290,4 +298,128 @@ test('get_locker_run returns the document, the receipt with its canonicalization
   assert.equal(disclosure.body.mode, 'disclosure');
   assert.equal(disclosure.body.leafRootMatches, true);
   assert.equal(disclosure.body.redactedPaths.length, 2);
+});
+
+// ───────────────── C. verify_receipt from mid-chain and across a clear (0.6.15, #583) ─────────────────
+
+// The vector file has no clear entry and no private key, so these chains are signed here with a
+// key made for the test, in the published format. Same helper as locker-export-verify.test.mjs.
+const { subtle } = (await import('node:crypto')).webcrypto;
+const enc = (s) => new TextEncoder().encode(s);
+const toHex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
+const b64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const sha = async (s) => toHex(await subtle.digest('SHA-256', enc(s)));
+
+async function signer() {
+  const pair = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const { kty, crv, x, y } = await subtle.exportKey('jwk', pair.publicKey);
+  const publicKey = { kty, crv, x, y };
+  const keyId = b64u(await subtle.digest('SHA-256', enc(JSON.stringify({ crv, kty, x, y }))));
+  let prev = '';
+  let index = 0;
+  const append = async (body) => {
+    index++;
+    const core = {
+      schema: 'locker.receipt/1', receiptId: `r${index}`, installId: 'clearedInstall', chainIndex: index, prevHash: prev,
+      bodySha256: await sha(body), leafRoot: await sha('leaves of ' + body), capturedAt: '2026-12-04T00:00:00.000Z', keyId,
+    };
+    const canonical = '{' + Object.keys(core).sort().map((k) => JSON.stringify(k) + ':' + JSON.stringify(core[k])).join(',') + '}';
+    const hash = await sha(canonical);
+    const signature = b64u(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, enc(canonical)));
+    prev = hash;
+    return { ...core, hash, signature, publicKey };
+  };
+  return { append, head: () => prev };
+}
+
+// The clear document as Core writes it: canonical, keys in order (LockerChainClear.ClearDocument).
+const clearDoc = (count, from, to, headHash) =>
+  JSON.stringify({ by: 'owner', cleared: { count, from, headHash, to }, clearedAt: '2026-12-04T00:00:00.000Z', schema: 'locker.clear/1' });
+
+test('verify_receipt checks one receipt from the middle of a chain without calling it a break', async () => {
+  const second = VECTORS.chain.receipts[1];
+  const alone = await mcp.call('verify_receipt', { receipts: [second] });
+  assert.equal(alone.intact, true, 'the receipt an agent just read is not a broken chain');
+  assert.equal(alone.signaturesValid, true);
+  assert.deepEqual(alone.start, { position: 2, checkedAgainst: 'unchecked' });
+  assert.match(alone.hint, /starts at chain position 2; the link back from there was not checked/);
+
+  // Still strict where it can be: position 1 must start from the genesis, and a pin is a pin.
+  const first = await mcp.call('verify_receipt', { receipts: [VECTORS.chain.receipts[0]] });
+  assert.deepEqual(first.start, { position: 1, checkedAgainst: 'genesis' });
+  const forgedFirst = await mcp.call('verify_receipt', { receipts: [{ ...VECTORS.chain.receipts[0], prevHash: 'a'.repeat(64) }] });
+  assert.equal(forgedFirst.intact, false);
+  const pinned = await mcp.call('verify_receipt', { receipts: [second], genesisPrevHash: second.prevHash });
+  assert.equal(pinned.intact, true);
+  assert.equal(pinned.start.checkedAgainst, 'given');
+  const wrongPin = await mcp.call('verify_receipt', { receipts: [second], genesisPrevHash: 'b'.repeat(64) });
+  assert.equal(wrongPin.intact, false);
+  assert.equal(wrongPin.brokenAt, 0);
+
+  // A changed receipt is still caught when it stands alone: its hash no longer matches.
+  const changed = await mcp.call('verify_receipt', { receipts: [{ ...second, capturedAt: '2031-01-01T00:00:00.000Z' }] });
+  assert.equal(changed.intact, false);
+});
+
+test('verify_receipt accepts cleared positions only when the clear document accounts for them', async () => {
+  const s = await signer();
+  await s.append('{"n":1}');
+  await s.append('{"n":2}');
+  const seal = await s.append('{"schema":"locker.seal/1"}');
+  await s.append('{"n":4}');
+  const doc = clearDoc(3, 1, 4, s.head());
+  const clear = await s.append(doc);
+  const six = await s.append('{"n":6}');
+  await s.append('{"n":7}');
+  const eight = await s.append('{"n":8}');
+
+  // With the clear document, as text or as the object get_locker_run returns: intact.
+  for (const given of [doc, JSON.parse(doc)]) {
+    const ok = await mcp.call('verify_receipt', { receipts: [seal, clear, six], clearDocuments: [given] });
+    assert.equal(ok.intact, true, ok.hint);
+    assert.equal(ok.signaturesValid, true);
+    assert.deepEqual(ok.start, { position: 3, checkedAgainst: 'clear' });
+    assert.deepEqual(ok.cleared.map((c) => [c.from, c.to, c.clearAt]), [[1, 2, 5], [4, 4, 5]]);
+  }
+
+  // Without it, nothing says why positions are missing: a break that names the gap and the way out.
+  const noDoc = await mcp.call('verify_receipt', { receipts: [seal, clear, six] });
+  assert.equal(noDoc.intact, false);
+  assert.equal(noDoc.brokenAt, 1);
+  assert.deepEqual(noDoc.gap, { from: 4, to: 4 });
+  assert.match(noDoc.hint, /clearDocuments/);
+
+  // A clear document changed after it was receipted accounts for nothing.
+  const forged = await mcp.call('verify_receipt', { receipts: [seal, clear, six], clearDocuments: [clearDoc(3, 1, 4, 'f'.repeat(64))] });
+  assert.equal(forged.intact, false);
+  assert.equal(forged.clearDocumentsUnmatched, 1);
+
+  // A receipt dropped after the clear: the clear covers 1 to 4, not 7.
+  const dropped = await mcp.call('verify_receipt', { receipts: [seal, clear, six, eight], clearDocuments: [doc] });
+  assert.equal(dropped.intact, false);
+  assert.equal(dropped.brokenAt, 3);
+  assert.deepEqual(dropped.gap, { from: 7, to: 7 });
+
+  // Out of order is said plainly.
+  const shuffled = await mcp.call('verify_receipt', { receipts: [six, clear] });
+  assert.equal(shuffled.intact, false);
+  assert.match(shuffled.hint, /out of order/);
+});
+
+test('archive_run tells the truth about the allowance: kept while recording, refused once recording has stopped', async () => {
+  const { result } = await mcp.rpc('tools/list', {});
+  const tool = result.tools.find((t) => t.name === 'archive_run');
+  assert.doesNotMatch(tool.description, /Never blocks/);
+  assert.match(tool.description, /409 locker_recording_stopped/);
+
+  const run = { workflow: { name: 'nightly' }, status: 'success' };
+  const kept = await mcp.call('archive_run', { installId: 'lockedInstall', run });
+  assert.equal(kept.receiptId, RECEIPT, 'past the allowance the run is still kept');
+  assert.equal(kept.allowance.exhausted, true);
+  assert.match(kept.hint, /wait for a plan/);
+  assert.doesNotMatch(kept.hint, /once Billing lands/);
+
+  const refused = await mcp.call('archive_run', { installId: 'stoppedInstall', run });
+  assert.equal(refused.error.code, 'locker_recording_stopped');
+  assert.match(refused.error.message, /Recording stopped on 2027-01-15/, 'the refusal says the day');
 });

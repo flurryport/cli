@@ -299,6 +299,8 @@ const BUDGET = {
   // get_locker_run, list_locker_installs, create_locker_install, verify_receipt): the
   // signed run archive, slice 2 of the platform pass. Descriptions at their lean form.
   // 0.6.14 (2026-11-06): +find_locker_runs (the find-a-value scan); fits under the line.
+  // 0.6.15 (2026-12-04, #583): verify_receipt gained clearDocuments and says where a run
+  // starts; archive_run says what happens past the allowance. Trimmed to fit under the line.
   ownerToolsListChars: 86_000,
   // Raised 2026-08-26 for ruled contract text, after trimming: the rooms bash put
   // forSections (#411), checkOnly + the oversize warning (#405), the body

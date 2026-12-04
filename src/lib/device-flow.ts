@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { AnonApiError, type AnonApiClient, type PollDeviceHandoffResponse } from './anon-api.js';
 import { BoundedDelivery } from './one-shot-delivery.js';
 import type { StoredAnonSession } from './anon-session.js';
+import { TickLatch } from './tick-latch.js';
 
 /**
  * Client half of the device-flow hand-off (spec §6): the moment an anon session exists,
@@ -28,6 +29,7 @@ export class DeviceFlowController {
   private pendingRelease: PollDeviceHandoffResponse | null = null;
   /** In-flight latch + bounded retry for delivery (shared protocol, round 3). */
   private readonly delivery = new BoundedDelivery();
+  private readonly latch = new TickLatch();
 
   constructor(
     private readonly client: AnonApiClient,
@@ -50,7 +52,18 @@ export class DeviceFlowController {
     this.timer = null;
   }
 
+  /** One tick at a time (tick-latch.ts): a slow tick is not joined by the next one. */
   private async tick(): Promise<void> {
+    const ticket = this.latch.enter();
+    if (ticket === null) return;
+    try {
+      await this.runTick();
+    } finally {
+      this.latch.leave(ticket);
+    }
+  }
+
+  private async runTick(): Promise<void> {
     if (this.done || !this.session) return;
     // A delivery in flight, or a one-shot release collected but not yet
     // delivered: never re-poll a release the server will not repeat. The

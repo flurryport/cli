@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { AuthApiError, type AuthApiClient } from './auth-api.js';
 import { BoundedDelivery } from './one-shot-delivery.js';
+import { TickLatch } from './tick-latch.js';
 
 /**
  * Client half of the in-flow write grant (ratified 2026-07-20): once authenticated
@@ -33,6 +34,7 @@ export class WriteUpgradeController {
   private pendingGrant: string | null = null;
   /** In-flight latch + bounded retry for delivery (shared protocol, round 3). */
   private readonly delivery = new BoundedDelivery();
+  private readonly latch = new TickLatch();
 
   constructor(
     private readonly getClient: () => AuthApiClient,
@@ -58,7 +60,18 @@ export class WriteUpgradeController {
     this.timer = null;
   }
 
+  /** One tick at a time (tick-latch.ts): a slow tick is not joined by the next one. */
   private async tick(): Promise<void> {
+    const ticket = this.latch.enter();
+    if (ticket === null) return;
+    try {
+      await this.runTick();
+    } finally {
+      this.latch.leave(ticket);
+    }
+  }
+
+  private async runTick(): Promise<void> {
     if (this.done) return;
     // A delivery in flight, or a one-shot grant collected but not yet delivered:
     // never re-poll a release the server will not repeat. The concurrency guard

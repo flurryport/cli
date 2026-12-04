@@ -119,3 +119,131 @@ test('run as a command: exit 0 on an intact bundle, 1 on a broken one, 2 without
   const empty = spawnSync(process.execPath, [VERIFIER, mkdtempSync(join(tmpdir(), 'locker-empty-'))], { encoding: 'utf8' });
   assert.equal(empty.status, 2);
 });
+
+// ── A cleared chain (board 582) ──────────────────────────────────────────────────────────────
+// The vector file has no clear entry and no private key, so these chains are signed here with a
+// key made for the test, in the published format: the verifier under test is still the embedded one.
+const { subtle } = (await import('node:crypto')).webcrypto;
+const enc = (s) => new TextEncoder().encode(s);
+const toHex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
+const b64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const sha = async (s) => toHex(await subtle.digest('SHA-256', typeof s === 'string' ? enc(s) : s));
+
+async function signer() {
+  const pair = await subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const { kty, crv, x, y } = await subtle.exportKey('jwk', pair.publicKey);
+  const publicKey = { kty, crv, x, y };
+  const keyId = b64u(await subtle.digest('SHA-256', enc(JSON.stringify({ crv, kty, x, y }))));
+  let prev = '';
+  let index = 0;
+  /** Appends one entry to the chain and returns its signed receipt. */
+  const append = async (body) => {
+    index++;
+    const core = {
+      schema: 'locker.receipt/1',
+      receiptId: `r${index}`,
+      installId: 'clearedInstall',
+      chainIndex: index,
+      prevHash: prev,
+      bodySha256: await sha(body),
+      leafRoot: await sha('leaves of ' + body),
+      capturedAt: '2026-12-02T00:00:00.000Z',
+      keyId,
+    };
+    // Canonical core: the keys sorted, no whitespace.
+    const canonical = '{' + Object.keys(core).sort().map((k) => JSON.stringify(k) + ':' + JSON.stringify(core[k])).join(',') + '}';
+    const hash = await sha(canonical);
+    const signature = b64u(await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, enc(canonical)));
+    prev = hash;
+    return { ...core, hash, signature, publicKey };
+  };
+  return { append, publicKey, keyId, head: () => ({ index, hash: prev }) };
+}
+
+const clearDoc = (count, from, to, headHash) =>
+  JSON.stringify({ by: 'owner', cleared: { count, from, headHash, to }, clearedAt: '2026-12-02T00:00:00.000Z', schema: 'locker.clear/1' });
+
+function clearedBundle(s, receipts, documents) {
+  const dir = bundle(receipts, documents, false);
+  // The head the manifest names is the last receipt in the bundle, as an export writes it.
+  const lastReceipt = receipts[receipts.length - 1];
+  const head = { index: lastReceipt.chainIndex, hash: lastReceipt.hash };
+  writeFileSync(
+    join(dir, 'install.json'),
+    JSON.stringify({ schema: 'locker.export/1', installId: 'clearedInstall', keyId: s.keyId, publicKey: s.publicKey, chainHead: head.index, chainHash: head.hash, receipts: receipts.length })
+  );
+  return dir;
+}
+
+test('a cleared chain is intact: the positions cleared are accounted for by the signed clear entry that follows', async () => {
+  const s = await signer();
+  await s.append('{"n":1}');
+  await s.append('{"n":2}');
+  await s.append('{"n":3}');
+  const doc = clearDoc(3, 1, 3, s.head().hash);
+  const clear = await s.append(doc);
+  const after = await s.append('{"n":5}');
+
+  const lines = [];
+  const result = await verifyBundle(clearedBundle(s, [clear, after], { 4: doc, 5: '{"n":5}' }), (l) => lines.push(l));
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.receipts, 2);
+  assert.equal(result.cleared, 3);
+  assert.equal(result.documents, 2);
+  assert.match(lines.join('\n'), /Receipts 1 to 3 were cleared .* receipt 4 is the signed record/);
+});
+
+test('entries that a clear leaves standing split the gap, and each part is accounted for by the same clear', async () => {
+  const s = await signer();
+  await s.append('{"n":1}');
+  await s.append('{"n":2}');
+  const seal = await s.append('{"schema":"locker.seal/1"}');
+  await s.append('{"n":4}');
+  const doc = clearDoc(3, 1, 4, s.head().hash);
+  const clear = await s.append(doc);
+
+  const result = await verifyBundle(clearedBundle(s, [seal, clear], { 3: '{"schema":"locker.seal/1"}', 5: doc }));
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.cleared, 3);
+});
+
+test('a gap with no clear entry to account for it is still a break', async () => {
+  const s = await signer();
+  await s.append('{"n":1}');
+  await s.append('{"n":2}');
+  await s.append('{"n":3}');
+  const doc = clearDoc(3, 1, 3, s.head().hash);
+  const clear = await s.append(doc);
+  const five = await s.append('{"n":5}');
+  await s.append('{"n":6}');
+  const seven = await s.append('{"n":7}');
+
+  // The clear document left out of the bundle: nothing says positions 1 to 3 were cleared.
+  const noDoc = await verifyBundle(clearedBundle(s, [clear, five], {}));
+  assert.equal(noDoc.ok, false);
+  assert.match(noDoc.reason, /does not link/);
+  assert.match(noDoc.reason, /no clear entry accounts for it/);
+
+  // The clear document changed after it was receipted, to claim more than was cleared.
+  const forged = await verifyBundle(clearedBundle(s, [clear, five], { 4: clearDoc(3, 1, 3, 'f'.repeat(64)) }));
+  assert.equal(forged.ok, false);
+
+  // A receipt dropped after the clear: the clear covers 1 to 3, not 6.
+  const dropped = await verifyBundle(clearedBundle(s, [clear, five, seven], { 4: doc }));
+  assert.equal(dropped.ok, false);
+  assert.equal(dropped.chainIndex, 7);
+  assert.match(dropped.reason, /out of sequence; 6 was expected/);
+});
+
+test('a clear that says it removed less than is gone does not cover the rest', async () => {
+  const s = await signer();
+  await s.append('{"n":1}');
+  await s.append('{"n":2}');
+  await s.append('{"n":3}');
+  const doc = clearDoc(2, 1, 2, s.head().hash);
+  const clear = await s.append(doc);
+
+  const result = await verifyBundle(clearedBundle(s, [clear], { 4: doc }));
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /receipts 1 to 3 are not in the bundle/);
+});

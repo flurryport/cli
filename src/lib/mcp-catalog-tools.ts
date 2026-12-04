@@ -4,7 +4,8 @@ import { CatalogApiError, getRecipe, lintRecipe, listRecipes, rankRecipesByQuery
 import { sanitizeOutboundError } from './fetch-error.js';
 import { resolveWebBaseUrl } from './mcp-meta.js';
 import { verifyChain } from './hashchain.js';
-import { parseReceipt, verifyBody, verifyReceipts, type ReceiptJwk, type SignedReceipt } from './receipts.js';
+import { parseReceipt, verifyBody, type ReceiptJwk, type SignedReceipt } from './receipts.js';
+import { verifyReceiptRun } from './receipt-run.js';
 
 /**
  * Catalog agent surface (B3.3): search_recipes / get_recipe. Mode-independent, read-only,
@@ -317,32 +318,51 @@ export function registerCatalogTools(server: McpServer): RegisteredTool[] {
       description:
         'Verify a Locker receipt, or a run of them oldest first, against the install\'s public key and the ' +
         'chain in ONE call, with no server and no account. Use on what get_locker_run, archive_run or an ' +
-        'export bundle returned; never hand-roll the hash or the signature check. Pass body (the run document, ' +
+        'export bundle returned; never hand-roll the hash or the signature check. Pass body (the run data, ' +
         'or its disclosure document after a redaction) with a single receipt to also check bodySha256 or ' +
         'leafRoot; a redacted field still verifies by its hash. Pass publicKey to pin a key instead of ' +
-        'trusting the one on the receipt. Returns intact, signaturesValid, brokenAt, count, nextPrevHash, ' +
-        'keyIds, body, and anchored (false until the timestamp anchor lands).',
+        'trusting the one on the receipt. A run may start past chain position 1: start says where, and whether ' +
+        'the link before it was checked. Positions a clear removed need the clear entry\'s document in ' +
+        'clearDocuments; any other gap is a break. Returns ' +
+        'intact, signaturesValid, brokenAt, count, nextPrevHash, keyIds, start, cleared, body, and anchored ' +
+        '(false until the timestamp anchor lands).',
       inputSchema: {
         receipts: z.array(z.record(z.string(), z.unknown())).min(1).max(5000)
           .describe('Signed receipt documents (schema locker.receipt/1), oldest first.'),
         publicKey: z.object({ kty: z.literal('EC'), crv: z.literal('P-256'), x: z.string(), y: z.string() }).optional()
           .describe('Pin this JWK; default is the key on each receipt (its thumbprint must equal keyId either way).'),
         genesisPrevHash: z.string().max(200).optional()
-          .describe('What the first receipt\'s prevHash must equal (default "", a chain from its genesis).'),
+          .describe('What the first receipt\'s prevHash must equal (default "" at chain position 1; past it, unchecked).'),
+        clearDocuments: z.array(z.unknown()).max(50).optional()
+          .describe('Each clear entry\'s document (locker.clear/1): the run field get_locker_run returns, or its text.'),
         body: z.string().max(2_000_000).optional()
-          .describe('With one receipt: the run document or disclosure document to check against it.'),
+          .describe('With one receipt: the run data or its disclosure document to check against it.'),
       },
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ receipts, publicKey, genesisPrevHash, body }:
-      { receipts: Record<string, unknown>[]; publicKey?: ReceiptJwk; genesisPrevHash?: string; body?: string }) => {
+    async ({ receipts, publicKey, genesisPrevHash, clearDocuments, body }:
+      { receipts: Record<string, unknown>[]; publicKey?: ReceiptJwk; genesisPrevHash?: string; clearDocuments?: unknown[]; body?: string }) => {
       const parsed: SignedReceipt[] = [];
       for (let i = 0; i < receipts.length; i++) {
         const r = parseReceipt(receipts[i]);
         if (!r) return fail(400, `receipts[${i}] is not a locker.receipt/1 document.`, 'Pass the receipt object exactly as get_locker_run or archive_run returned it.');
         parsed.push(r);
       }
-      const result = await verifyReceipts(parsed, { publicKey, genesisPrevHash });
+      const result = await verifyReceiptRun(parsed, { publicKey, genesisPrevHash, clearDocuments });
+      const from = result.start.position;
+      const startNote = result.start.checkedAgainst === 'unchecked'
+        ? ` The run starts at chain position ${from}; the link back from there was not checked, which needs the earlier receipts.`
+        : result.start.checkedAgainst === 'clear'
+          ? ` Positions 1 to ${from - 1} were cleared; the clear entry at position ${result.cleared[0].clearAt} is the signed record of it.`
+          : '';
+      const gapWords = result.gap
+        ? result.gap.from === result.gap.to ? `position ${result.gap.from} is` : `positions ${result.gap.from} to ${result.gap.to} are`
+        : '';
+      const breakHint = result.breakKind === 'gap'
+        ? `Receipt ${result.brokenAt} is at chain position ${result.gap!.to + 1}, and ${gapWords} not in hand. If the archive was cleared, pass the clear entry's document in clearDocuments (get_locker_run on the clear's receipt, its run field); if not, pass the missing receipts. Until then nothing from there on is linked to what came before.`
+        : result.breakKind === 'order'
+          ? `Receipt ${result.brokenAt} is out of order: pass receipts oldest first, each chainIndex higher than the one before.`
+          : `Chain breaks at receipt ${result.brokenAt}: its prevHash or hash does not match. Do not trust anything after it; tell your human which receipt broke.`;
       let bodyCheck: Awaited<ReturnType<typeof verifyBody>> | null = null;
       if (body !== undefined) {
         if (parsed.length !== 1) return fail(400, 'body applies to exactly one receipt.', 'Verify the run first, then the one receipt with its body.');
@@ -357,21 +377,25 @@ export function registerCatalogTools(server: McpServer): RegisteredTool[] {
         count: result.count,
         nextPrevHash: result.nextPrevHash,
         keyIds: result.keyIds,
+        start: result.start,
+        cleared: result.cleared,
+        ...(result.gap ? { gap: result.gap } : {}),
+        ...(result.clearDocumentsUnmatched ? { clearDocumentsUnmatched: result.clearDocumentsUnmatched } : {}),
         body: bodyCheck,
         anchored: false,
         hint: !result.intact
-          ? `Chain breaks at receipt ${result.brokenAt}: its prevHash or hash does not match. Do not trust anything after it; tell your human which receipt broke.`
+          ? breakHint
           : !result.signaturesValid
-            ? `Chain links, but the signature fails on receipt(s) ${result.badSignatures.join(', ')}: the document or the key is not what the install signed.`
+            ? `Chain links, but the signature fails on receipt(s) ${result.badSignatures.join(', ')}: the receipt or the key is not what the install signed.`
             : !bodyOk
               ? bodyCheck!.mode === 'disclosure'
                 ? 'Receipt valid, but the disclosure document does not reproduce leafRoot: a disclosed value was changed.'
-                : 'Receipt valid, but the body\'s SHA-256 is not the receipt\'s bodySha256: these are not the stored bytes (after a redaction, verify the disclosure document instead).'
+                : 'Receipt valid, but the SHA-256 of the run data is not the receipt\'s bodySha256: these are not the stored bytes (after a redaction, verify the disclosure document instead).'
               : bodyCheck
                 ? bodyCheck.mode === 'disclosure'
                   ? `Receipt and disclosure document verify; ${bodyCheck.redactedPaths.length} redacted leaf(s) hold by their hashes.`
-                  : 'Receipt and body verify: these are the bytes FlurryPORT recorded at that chain position.'
-                : `Receipt(s) verify: ${result.count} link(s), every signature valid under key(s) ${result.keyIds.join(', ')}.`,
+                  : 'Receipt and run data verify: these are the bytes FlurryPORT recorded at that chain position.'
+                : `Receipt(s) verify: ${result.count} link(s), every signature valid under key(s) ${result.keyIds.join(', ')}.${startNote}`,
       });
     },
   ));

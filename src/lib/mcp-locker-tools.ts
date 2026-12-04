@@ -58,7 +58,7 @@ const runShape = {
     id: z.string().max(200).optional(),
     name: z.string().max(200).describe('What the human would call this task or workflow.'),
   }),
-  id: z.string().max(200).optional().describe('Your own run or task id. It is the idempotency key: resending the same id with the same document returns the first receipt.'),
+  id: z.string().max(200).optional().describe('Your own run or task id. It is the idempotency key: resending the same id with the same run data returns the first receipt.'),
   status: z.enum(['success', 'error', 'cancelled', 'waiting', 'running', 'unknown']),
   startedAt: z.string().max(40).optional().describe('ISO 8601.'),
   finishedAt: z.string().max(40).optional().describe('ISO 8601.'),
@@ -75,7 +75,7 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
       title: 'List locker installs',
       description:
         'List the Locker installs this account owns or holds a membership in: the signed run archive, one ' +
-        'install per connector (any-HTTP, agent; Zapier, Make and n8n later). Returns installId, endpointId, ' +
+        'install per connector (any-HTTP, agent, Zapier, Make, n8n). Returns installId, endpointId, ' +
         'platform, name, relation (owner or member), runs kept, the chain head, the allowance pooled across ' +
         'the account, and actions (the reader, the key page, the plan page). Read-only. The runs themselves ' +
         'are captures on the install\'s endpointId, so list_captures and get_capture read them too; get_locker_run ' +
@@ -169,11 +169,14 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
         'Archive one run into a Locker install and get its signed receipt. Omit installId to use this agent\'s own ' +
         'install, created on first use and named after this MCP client. Archive a whole task (workflow = the task ' +
         'name, inputs = the brief, outputs = what you delivered, labels = the ids of anything you created) or one ' +
-        'consequential act; never every tool call. Never blocks on the allowance: past it the run is still kept ' +
-        'and allowance.state says so; the plan page is a human act. run.id is the idempotency key (same id and ' +
-        'same document: the first receipt, duplicate true; same id, different document: refused). Over 1 MB is ' +
-        'refused before storage: resend with digests in place of bodies. The receipt proves FlurryPORT recorded ' +
-        'this document at this chain position under this install; it does not prove this agent held a key. ' +
+        'consequential act; never every tool call. Past the free allowance Locker keeps recording for 30 days: ' +
+        'the run is still kept, allowance.exhausted is true and allowance.planUrl is the plans page. Once ' +
+        'recording has stopped the call is refused with 409 locker_recording_stopped and the refusal says the ' +
+        'day it stopped. Choosing a plan is for a person, not the agent. ' +
+        'run.id is the idempotency key (same id and ' +
+        'same run data: the first receipt, duplicate true; same id, different run data: refused). Over 1 MB is ' +
+        'refused before storage: resend with digests in place of the large inputs or outputs. The receipt proves FlurryPORT recorded ' +
+        'this run data at this chain position under this install; it does not prove this agent held a key. ' +
         'Check any receipt offline with verify_receipt.',
       inputSchema: {
         installId: z.string().max(64).optional().describe('From list_locker_installs or create_locker_install; omit for this agent\'s own install.'),
@@ -208,7 +211,7 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
         if (bytes > MAX_RUN_BYTES) {
           return fail({
             code: 'locker_run_too_large',
-            message: `The run document is ${bytes} bytes; the cap is ${MAX_RUN_BYTES}. Put a SHA-256 digest where inputs or outputs were and resend.`,
+            message: `The run is ${bytes} bytes; the cap is ${MAX_RUN_BYTES}. Put a SHA-256 digest where inputs or outputs were and resend.`,
           }, seams.meta());
         }
         const res = await ctx.client.post(`/api/v1/locker/installs/${encodeURIComponent(target)}/runs`, doc) as Record<string, unknown>;
@@ -228,7 +231,7 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
             : ensured?.InstalledPlugin === true
               ? 'Archived, and this is the account\'s first Locker install: Locker now has an aside entry in the workspace. Tell your human. The receipt verifies offline with verify_receipt.'
               : allowance?.exhausted
-                ? 'Archived and kept; the free allowance is used up, so the reader will lock past it once Billing lands. Relay allowance.planUrl to your human.'
+                ? 'Archived and kept. The free allowance is used up: reading and searching the run data wait for a plan, and Locker keeps recording for 30 days. Relay allowance.planUrl to your human.'
                 : 'Archived. Hand the receipt (or verifyUrl) to anyone who should be able to check it; verify_receipt checks it with no account.',
         }, seams.meta());
       } catch (err) {
@@ -242,8 +245,8 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
     {
       title: 'Get locker run',
       description:
-        'Read one archived run with its receipt: the stored document (or its disclosure document after a ' +
-        'redaction, or nothing once the body aged out), the chain position, the signature, the install\'s public ' +
+        'Read one archived run with its receipt: the run data (or its disclosure document after a ' +
+        'redaction, or nothing once the run data aged out), the chain position, the signature, the install\'s public ' +
         'key, the redacted paths, and the verify URL. The receipt names its canonicalization (RFC 8785) so ' +
         'verify_receipt can check it offline. A member of the install\'s endpoint reads it; a stranger gets 404.',
       inputSchema: {
@@ -273,10 +276,10 @@ export function registerLockerTools(server: McpServer, ctx: AuthToolContext, sea
           archivedAt: res.CapturedAt,
           verifyUrl: res.VerifyUrl,
           hint: res.BodyPurged === true
-            ? 'The body aged out at the retention window; the receipt still verifies by its hash, signature and chain position.'
+            ? 'The run data aged out at the retention window; the receipt still verifies by its hash, signature and chain position.'
             : res.IsDisclosure === true
-              ? 'This run was redacted: the document is in disclosure form. verify_receipt with this document checks leafRoot; the redacted leaves verify by their hashes.'
-              : 'verify_receipt with this receipt and the run document checks the signature, the chain hash and bodySha256 with no server.',
+              ? 'This run was redacted: run holds its disclosure document. verify_receipt with it checks leafRoot; the redacted leaves verify by their hashes.'
+              : 'verify_receipt with this receipt and the run data checks the signature, the chain hash and bodySha256 with no server.',
         }, seams.meta());
       } catch (err) {
         return seams.mapError(err);

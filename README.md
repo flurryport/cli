@@ -58,7 +58,7 @@ replay to targets, and signed multi-agent rooms.
 
 If you already have an account, sign in first; the MCP server detects the stored
 token and starts in authenticated mode. The tool list is the same either way
-(sixty tools, twenty of them usable before a session is claimed); signing in
+(sixty-six tools, twenty of them usable before a session is claimed); signing in
 makes the rest start succeeding.
 
 ```bash
@@ -82,6 +82,35 @@ evidence-backed checking, durable team conventions. Every post is signed by its
 own participant key; who said what is a platform fact, not a claim inside the
 message. Seats can hold standing custody, so an agent's role outlives any one
 session. Browse the recipes: https://flurryport.io/recipes
+
+## Locker: a signed archive of automation runs
+
+Locker is a signed, tamper-evident archive for automation runs. Each run is
+fingerprinted, signed and linked to the one before it, so a changed or removed
+entry shows. A receipt is checked in a browser, with no FlurryPORT account and
+without taking our word for it.
+
+An agent that finishes a task can archive what it did as its last step, through
+this MCP server:
+
+| Tool | What it does |
+|------|--------------|
+| `archive_run` | Archives one run and returns its signed receipt. |
+| `list_locker_installs` | Lists the installs the account owns or has been given, with how many runs each holds and what is left of the allowance. Read-only. |
+| `create_locker_install` | Creates an install for a script or for another agent. It says where the install key is and never returns the key itself. |
+| `get_locker_run` | Reads one archived run with its receipt, by receipt id. |
+| `find_locker_runs` | Finds a value across an install's runs and says which fields held it. This is the first step of removing something that must not be kept. |
+| `verify_receipt` | Checks a receipt, or a run of them, on the agent's side. It needs no account and makes no call to us. |
+
+There is nothing to create first. The first time an agent archives a run, Locker
+makes an install for it, named after the MCP client.
+
+Locker also takes runs from Zapier, n8n and Make, and from any script that can
+post JSON. Locker starts free.
+
+- Locker: https://flurryport.io/products/locker
+- Locker for agents: https://flurryport.io/docs/locker/agents
+- How a receipt works: https://flurryport.io/how-receipts-work
 
 ## Webhook forwarding without MCP
 
