@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.flurryport/webhooks-and-rooms",
   "title": "FlurryPORT",
-  "description": "Webhook capture and replay, delivery pipes, signed rooms, and a signed archive of automation runs.",
+  "description": "A signed archive of automation runs, webhook capture and replay, delivery pipes, and signed rooms.",
   "version": "0.6.15",
   "websiteUrl": "https://flurryport.io",
   "repository": {
